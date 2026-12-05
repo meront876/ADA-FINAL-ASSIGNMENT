@@ -1,0 +1,239 @@
+---
+title: "Data cleaning: cancer history and fruit/vegetable intake among adults 40+ (BRFSS 2025)"
+author: "Meron Teshome"
+date: 'November 20'
+output:
+  
+---
+
+This file downloads the 2025 BRFSS data from the CDC website, keeps the variables I need, recedes them, applies the inclusion/exclusion criteria (Figure 1), and saves the data sets used in `analysis.Rmd`.
+
+## Load packages and open libraries
+
+```{r, message = F}
+pacman::p_load(haven, tidyverse, DiagrammeR, DiagrammeRsvg, rsvg)
+# haven: read the SAS transport (.XPT) file
+# tidyverse: data management
+# DiagrammeR: Figure 1
+# DiagrammeRsvg and rsvg: export Figure 1
+```
+
+## Download and import the 2025 BRFSS data
+
+The zipped file is about 65 MB. It is downloaded only once into a `data` folder.
+
+```{r}
+options(timeout = 3600)
+dir.create("data", showWarnings = FALSE)
+zip_file <- file.path("data", "LLCP2025XPT.zip")
+
+if (!file.exists(zip_file)) {
+  download.file("https://www.cdc.gov/brfss/annual_data/2025/files/LLCP2025XPT.zip",
+                zip_file, mode = "wb")
+}
+
+# the file inside the zip is named "LLCP2025.XPT " (with a space at the end), so remove the space
+xpt_name <- unzip(zip_file, list = TRUE)$Name[1]
+if (!file.exists(file.path("data", "LLCP2025.XPT"))) {
+  unzip(zip_file, exdir = "data")
+  file.rename(file.path("data", xpt_name), file.path("data", "LLCP2025.XPT"))
+}
+
+# variables needed for the analysis
+brfss_vars <- c("_AGEG5YR", "_SEX", "_RACEGR3",              # age, sex, race/ethnicity
+                "CHCSCNC1", "CHCOCNC1",                      # exposure: cancer history
+                "_FRUTSU1", "_VEGESU1", "_FRUITE1", "_VEGETE1", # outcome: fruit and vegetables
+                "_SMOKER3", "_BMI5CAT", "_EDUCAG", "_INCOMG1", "_TOTINDA", "_RFDRHV9") # candidate confounders
+
+BRFSS <- read_xpt(file.path("data", "LLCP2025.XPT"), col_select = all_of(brfss_vars)) %>%
+  zap_labels()
+names(BRFSS) <- sub("^_", "X_", names(BRFSS))   # names starting with "_" are hard to use in R
+nrow(BRFSS)   # all respondents
+```
+
+## Recode variables
+
+```{r}
+yes_no <- function(x) case_when(x == 1 ~ 1, x == 2 ~ 0)   # 1 = yes, 2 = no, 7/9 (don't know/refused) = NA
+
+BRFSS <- BRFSS %>%
+  mutate(
+    # ---- Exposure: cancer history ----
+    skin_ca  = yes_no(CHCSCNC1),   # ever told: skin cancer that is not melanoma
+    other_ca = yes_no(CHCOCNC1),   # ever told: melanoma or any other type of cancer
+    any_cancer = case_when(skin_ca == 1 | other_ca == 1 ~ 1,
+                           skin_ca == 0 & other_ca == 0 ~ 0),
+    cancer = factor(any_cancer, levels = 0:1, labels = c("No", "Yes")),
+    cancer_group = factor(case_when(skin_ca == 0 & other_ca == 0 ~ "No cancer",
+                                    skin_ca == 1 & other_ca == 0 ~ "Skin (non-melanoma) only",
+                                    other_ca == 1 ~ "Melanoma/other cancer"),
+                          levels = c("No cancer", "Skin (non-melanoma) only", "Melanoma/other cancer")),
+
+    # ---- Outcome: fruits and vegetables 5 or more times per day ----
+    # _FRUTSU1 and _VEGESU1 are times per day with 2 implied decimals (e.g. 150 = 1.5 times/day)
+    # _FRUITE1 / _VEGETE1 = 1 flags missing or implausible answers (excluded by CDC)
+    fv_flag = X_FRUITE1 == 1 | X_VEGETE1 == 1 | is.na(X_FRUTSU1) | is.na(X_VEGESU1),
+    fv_week = ifelse(fv_flag, NA, (X_FRUTSU1 + X_VEGESU1) / 100 * 7),   # times per week
+    fv5     = ifelse(is.na(fv_week), NA, as.numeric(fv_week >= 35)),    # 35+ per week = 5+ per day
+
+    # ---- Age, sex, race/ethnicity ----
+    age_cat = cut(X_AGEG5YR, breaks = c(4, 6, 8, 10, 12, 13),   # codes 5-13 = ages 40 to 80+
+                  labels = c("40-49", "50-59", "60-69", "70-79", "80+")),
+    sex = factor(case_when(X_SEX == 1 ~ "Male", X_SEX == 2 ~ "Female"), levels = c("Male", "Female")),
+    race = factor(case_when(X_RACEGR3 == 1 ~ "NH White",
+                            X_RACEGR3 == 2 ~ "NH Black",
+                            X_RACEGR3 == 5 ~ "Hispanic",
+                            X_RACEGR3 %in% 3:4 ~ "NH Other/Multiracial"),
+                  levels = c("NH White", "NH Black", "Hispanic", "NH Other/Multiracial")),
+
+    # ---- Candidate confounders ----
+    smoking = factor(case_when(X_SMOKER3 %in% 1:2 ~ "Current",
+                               X_SMOKER3 == 3 ~ "Former",
+                               X_SMOKER3 == 4 ~ "Never"),
+                     levels = c("Never", "Former", "Current")),
+    bmi = factor(case_when(X_BMI5CAT %in% 1:2 ~ "Under/normal",
+                           X_BMI5CAT == 3 ~ "Overweight",
+                           X_BMI5CAT == 4 ~ "Obese"),
+                 levels = c("Under/normal", "Overweight", "Obese")),
+    educ = factor(case_when(X_EDUCAG == 1 ~ "< High school",
+                            X_EDUCAG == 2 ~ "High school",
+                            X_EDUCAG == 3 ~ "Some college",
+                            X_EDUCAG == 4 ~ "College graduate"),
+                  levels = c("College graduate", "Some college", "High school", "< High school")),
+    # income has many missing answers, so "Missing" is kept as its own category
+    income = factor(case_when(X_INCOMG1 == 1 ~ "<$15k",
+                              X_INCOMG1 == 2 ~ "$15-<25k",
+                              X_INCOMG1 == 3 ~ "$25-<35k",
+                              X_INCOMG1 == 4 ~ "$35-<50k",
+                              X_INCOMG1 %in% 5:7 ~ "$50k+",
+                              TRUE ~ "Missing"),
+                    levels = c("$50k+", "$35-<50k", "$25-<35k", "$15-<25k", "<$15k", "Missing")),
+    phys_act = factor(case_when(X_TOTINDA == 1 ~ "Yes", X_TOTINDA == 2 ~ "No"), levels = c("Yes", "No")),
+    heavy_drink = factor(case_when(X_RFDRHV9 == 1 ~ "No", X_RFDRHV9 == 2 ~ "Yes"), levels = c("No", "Yes"))
+  )
+```
+
+## Check the recoding
+
+```{r}
+table(BRFSS$CHCSCNC1, BRFSS$skin_ca, useNA = "always")
+table(BRFSS$CHCOCNC1, BRFSS$other_ca, useNA = "always")
+table(BRFSS$cancer_group, BRFSS$cancer, useNA = "always")
+table(BRFSS$X_AGEG5YR, BRFSS$age_cat, useNA = "always")
+summary(BRFSS$fv_week)
+table(BRFSS$fv5, useNA = "always")
+```
+
+## Exclusions, one at a time
+
+- Exclusion 1: younger than 40 or age missing
+
+```{r}
+BRFSS1 <- BRFSS %>%
+  drop_na(age_cat)
+
+ex1 <- nrow(BRFSS) - nrow(BRFSS1)
+ex1
+```
+
+- Exclusion 2: don't know/refused on the cancer questions
+
+```{r}
+BRFSS2 <- BRFSS1 %>%
+  drop_na(any_cancer)
+
+ex2 <- nrow(BRFSS1) - nrow(BRFSS2)
+ex2
+```
+
+- Exclusion 3: missing or implausible fruit/vegetable data
+
+```{r}
+BRFSS3 <- BRFSS2 %>%
+  drop_na(fv5)
+
+ex3 <- nrow(BRFSS2) - nrow(BRFSS3)
+ex3
+```
+
+- Exclusion 4: missing covariates (income is kept, with "Missing" as its own category)
+
+```{r}
+BRFSS4 <- BRFSS3 %>%
+  drop_na(sex, race, smoking, bmi, educ, phys_act, heavy_drink)
+
+ex4 <- nrow(BRFSS3) - nrow(BRFSS4)
+ex4
+```
+
+- Exclusion 5: non-melanoma skin cancer as the only cancer, or cancer type unclear
+
+```{r}
+BRFSS5 <- BRFSS4 %>%
+  filter(cancer_group %in% c("No cancer", "Melanoma/other cancer"))
+
+ex5 <- nrow(BRFSS4) - nrow(BRFSS5)
+ex5
+table(BRFSS4$cancer_group, useNA = "always")   # 14,893 skin cancer only + NA = unclear type
+```
+
+## Figure 1
+
+The numbers in each box come from the exclusions above.
+
+```{r}
+figure1 <- grViz("digraph flowchart {
+
+      node [fontname = Helvetica, shape = rectangle, fontsize = 15]
+
+      node1 [label = '@@1']
+      node2 [label = '@@2']
+      node3 [label = '@@3']
+      node4 [label = '@@4']
+      node5 [label = '@@5']
+      node6 [label = '@@6']
+
+      node1 -> node2 -> node3 -> node4 -> node5 -> node6
+}
+      [1]: paste0('BRFSS 2025 respondents n = ', format(nrow(BRFSS), big.mark = ','))
+      [2]: paste0('Excluding ', format(ex1, big.mark = ','), ' younger than 40 or missing age \\n n = ', format(nrow(BRFSS1), big.mark = ','))
+      [3]: paste0('Excluding ', format(ex2, big.mark = ','), ' with unknown or refused cancer history \\n n = ', format(nrow(BRFSS2), big.mark = ','))
+      [4]: paste0('Excluding ', format(ex3, big.mark = ','), ' with missing or implausible fruit/vegetable data \\n n = ', format(nrow(BRFSS3), big.mark = ','))
+      [5]: paste0('Excluding ', format(ex4, big.mark = ','), ' with missing covariates \\n n = ', format(nrow(BRFSS4), big.mark = ','))
+      [6]: paste0('Excluding ', format(ex5, big.mark = ','), ' with non-melanoma skin cancer only or unclear cancer type \\n Analytic sample n = ', format(nrow(BRFSS5), big.mark = ','))
+      ")
+figure1
+```
+
+## Export Figure 1
+
+```{r}
+figure1 %>%
+  export_svg() %>%      # convert the DiagrammeR graph into SVG text
+  charToRaw() %>%       # convert the SVG text into the binary format needed for the next step
+  rsvg_pdf("Figure 1.pdf")   # save Figure 1 as a PDF in the working directory
+```
+
+## Save the analytic datasets
+
+Main analytic dataset (n = 191,404): the exposure is melanoma or any other cancer (Yes) vs no cancer (No).
+A second dataset keeps the adults with non-melanoma skin cancer only (n = 206,624); it is used only for one sensitivity analysis.
+
+```{r}
+analysis_vars <- c("fv5", "fv_week", "cancer", "cancer_group", "age_cat", "sex", "race",
+                   "smoking", "bmi", "educ", "income", "phys_act", "heavy_drink")
+
+# sensitivity dataset: any cancer (including non-melanoma skin cancer) vs no cancer
+with_skin <- BRFSS4 %>% select(all_of(analysis_vars))
+saveRDS(with_skin, "brfss2025_fv_cancer_with_skin.rds")
+nrow(with_skin)
+
+# main analytic dataset
+analytic <- BRFSS5 %>%
+  select(all_of(analysis_vars)) %>%
+  mutate(cancer = factor(ifelse(cancer_group == "No cancer", "No", "Yes"), levels = c("No", "Yes")),
+         cancer_group = droplevels(cancer_group))
+saveRDS(analytic, "brfss2025_fv_cancer_analytic.rds")
+nrow(analytic)
+table(analytic$cancer)
+```

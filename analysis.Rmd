@@ -1,0 +1,260 @@
+---
+title: "Cancer history and eating fruits/vegetables 5+ times per day among U.S. adults aged 40+ (BRFSS 2025)"
+author: "Meron Teshome"
+date: 'November 20'
+output:
+---
+
+## Research questions
+
+1. Is a history of cancer associated with eating fruits and vegetables 5 or more times per day among U.S. adults aged 40+?
+2. Is it still associated after adjusting for confounders?
+3. Does the association differ by sex (effect modification)?
+
+The analysis is unweighted (no BRFSS survey weights). It uses the datasets made by `data_cleaning.Rmd`.
+
+## Load packages and open libraries
+
+```{r, message = F}
+pacman::p_load(table1, flextable, officer, blorr, lmtest, car, broom, tidyverse)
+# table1: Table 1
+# flextable and officer: get Table 1 into Word
+# blorr: model fit statistics and Hosmer-Lemeshow test
+# lmtest: likelihood ratio test
+# car: VIF and compare coefficients
+# broom: Cook's D
+# tidyverse: data management and plots
+```
+
+odds.n.ends took more than 5 minutes per model on this large dataset, so I calculate the ORs and 95% CIs directly from the model coefficients:
+
+```{r}
+or_ci <- function(model) {
+  round(cbind(OR = exp(coef(model)), exp(confint.default(model))), 3)
+}
+```
+
+## Import the analytic dataset
+
+Adults aged 40+ with valid cancer history, valid fruit/vegetable data and no missing covariates, excluding those whose only cancer was non-melanoma skin cancer (n = 191,404). Exposure: melanoma or any other cancer (Yes) vs no cancer (No).
+
+```{r}
+BRFSS_ex <- readRDS("brfss2025_fv_cancer_analytic.rds") %>%
+  mutate(fv5_f = factor(fv5, levels = 0:1, labels = c("No", "Yes")))  # outcome: 5+ times/day
+nrow(BRFSS_ex)
+```
+
+## Check the exposure and outcome
+
+```{r}
+table(BRFSS_ex$cancer, useNA = "always")        # exposure
+table(BRFSS_ex$fv5_f, useNA = "always")         # outcome
+by(BRFSS_ex$fv_week, BRFSS_ex$fv5_f, summary)   # times/week by outcome group
+```
+
+## Make sure we have enough cases in each exposure/outcome category (by sex)
+
+If any cell has < 10 counts we would need to regroup.
+
+```{r}
+table(BRFSS_ex$fv5_f, BRFSS_ex$cancer, BRFSS_ex$sex)
+```
+
+## Table 1
+
+Labels for the variables, because the raw variable names are not publication-quality.
+
+```{r}
+BRFSS_ex <- BRFSS_ex %>%
+  mutate(cancer_t1 = factor(cancer, levels = c("No", "Yes"),
+                            labels = c("No cancer history", "Cancer history")))
+
+label(BRFSS_ex$age_cat)     <- "Age (years)"
+label(BRFSS_ex$sex)         <- "Sex"
+label(BRFSS_ex$race)        <- "Race/ethnicity"
+label(BRFSS_ex$educ)        <- "Education"
+label(BRFSS_ex$income)      <- "Household income"
+label(BRFSS_ex$smoking)     <- "Smoking status"
+label(BRFSS_ex$bmi)         <- "BMI category"
+label(BRFSS_ex$phys_act)    <- "Any leisure-time physical activity"
+label(BRFSS_ex$heavy_drink) <- "Heavy drinking"
+label(BRFSS_ex$fv5_f)       <- "Fruits/vegetables 5+ times per day"
+
+table1(~ age_cat + sex + race + educ + income + smoking + bmi + phys_act + heavy_drink + fv5_f | cancer_t1,
+       overall = "Total", rowlabelhead = "Variable",
+       footnote = "Cancer history = melanoma or any other cancer; non-melanoma skin cancer only excluded",
+       data = BRFSS_ex)
+```
+
+Chi-square test for each characteristic by cancer history:
+
+```{r}
+for (v in c("age_cat", "sex", "race", "educ", "income", "smoking", "bmi", "phys_act", "heavy_drink", "fv5_f")) {
+  print(paste(v, "p =", signif(chisq.test(table(BRFSS_ex[[v]], BRFSS_ex$cancer))$p.value, 3)))
+}
+```
+
+Get Table 1 into Word:
+
+```{r}
+tab1 <- table1(~ age_cat + sex + race + educ + income + smoking + bmi + phys_act + heavy_drink + fv5_f | cancer_t1,
+               overall = "Total", rowlabelhead = "Variable",
+               footnote = "Cancer history = melanoma or any other cancer; non-melanoma skin cancer only excluded",
+               data = BRFSS_ex)
+
+ft <- t1flex(tab1)   # convert to a flextable
+
+doc <- read_docx() %>%
+  body_add_flextable(ft)
+
+print(doc, target = "Table 1.docx")   # saves Table 1.docx in the working directory
+```
+
+## Box plot: fruit/vegetable times per week by cancer history
+
+```{r}
+ggplot(BRFSS_ex, aes(x = cancer, y = fv_week, fill = cancer)) +
+  geom_boxplot(outlier.alpha = 0.1) +
+  coord_cartesian(ylim = c(0, 100)) +
+  labs(x = "History of cancer", y = "Fruits + vegetables (times per week)") +
+  theme_bw()
+```
+
+## Model 1: unadjusted logistic regression
+
+```{r}
+model1 <- glm(fv5_f ~ cancer, data = BRFSS_ex, family = "binomial")
+summary(model1)  # log odds
+or_ci(model1)    # OR and 95% CI
+```
+
+**Interpretation:** the odds of eating fruits/vegetables 5+ times per day among adults with a cancer history are 1.02 times (95% CI 0.99 to 1.06) the odds among adults without a cancer history. The CI includes 1, so there is no association.
+
+## Model 2: adjusted for age, sex and race/ethnicity (confounders from the DAG)
+
+```{r}
+model2 <- glm(fv5_f ~ cancer + age_cat + sex + race, data = BRFSS_ex, family = "binomial")
+summary(model2)
+or_ci(model2)
+
+# compare coefficients between models 1 and 2
+compareCoefs(model1, model2)
+```
+
+## Other candidate confounders: 10% change-in-estimate rule (backward)
+
+Start from the model with all candidate confounders, then remove each one and see how much the cancer OR changes.
+
+```{r}
+model_full <- glm(fv5_f ~ cancer + age_cat + sex + race + smoking + bmi + educ + income + phys_act + heavy_drink,
+                  data = BRFSS_ex, family = "binomial")
+or_full <- exp(coef(model_full)["cancerYes"])
+or_full
+
+candidates <- c("smoking", "bmi", "educ", "income", "phys_act", "heavy_drink")
+change <- c()
+for (v in candidates) {
+  kept <- setdiff(candidates, v)
+  m <- glm(as.formula(paste("fv5_f ~ cancer + age_cat + sex + race +", paste(kept, collapse = " + "))),
+           data = BRFSS_ex, family = "binomial")
+  change[v] <- 100 * abs(exp(coef(m)["cancerYes"]) / or_full - 1)   # % change in the cancer OR
+}
+round(change, 2)
+
+# removing all six together: % change between the full model and model 2
+100 * abs(exp(coef(model2)["cancerYes"]) / or_full - 1)
+```
+
+No candidate changed the cancer OR by 10% or more (removing all of them together changed it by less than 1%), so none were kept. The final model is model 2.
+
+```{r}
+model3 <- model2   # final model: age, sex and race/ethnicity
+compareCoefs(model3, model_full)
+```
+
+## Effect modification by sex: interaction term and likelihood ratio test
+
+```{r}
+model4 <- glm(fv5_f ~ cancer + age_cat + sex + race + cancer:sex, data = BRFSS_ex, family = "binomial")
+summary(model4)
+
+# likelihood ratio test: does the interaction improve model fit? (p < 0.10 = effect modification)
+lrtest(model3, model4)
+```
+
+## Sex-stratified models
+
+```{r}
+males   <- BRFSS_ex %>% filter(sex == "Male")
+females <- BRFSS_ex %>% filter(sex == "Female")
+
+m_male_unadj   <- glm(fv5_f ~ cancer, data = males, family = "binomial")
+m_male_adj     <- glm(fv5_f ~ cancer + age_cat + race, data = males, family = "binomial")
+m_female_unadj <- glm(fv5_f ~ cancer, data = females, family = "binomial")
+m_female_adj   <- glm(fv5_f ~ cancer + age_cat + race, data = females, family = "binomial")
+
+or_ci(m_male_unadj)
+or_ci(m_male_adj)
+or_ci(m_female_unadj)
+or_ci(m_female_adj)
+```
+
+## Assumption: multicollinearity (VIF)
+
+```{r}
+vif(model3)
+```
+
+## Assumption: linearity of the logit
+
+All predictors are categorical (no continuous variables), so the Box-Tidwell test is not needed.
+
+## Influential observations: Cook's distance
+
+Following the class guidance, I look at Cook's D but do **not** delete observations based on a statistical cutoff.
+
+```{r}
+plot(model3, which = 4, id.n = 3, col = "red")
+
+model3.data <- augment(model3)
+cutoff <- 4 / nrow(BRFSS_ex)
+sum(model3.data$.cooksd > cutoff)          # number above 4/n
+100 * mean(model3.data$.cooksd > cutoff)   # percent above 4/n
+max(model3.data$.cooksd)                   # largest Cook's D
+```
+
+## Model fit: fit statistics and Hosmer-Lemeshow test
+
+```{r}
+blr_model_fit_stats(model3)
+
+# Hosmer-Lemeshow goodness of fit: p > 0.05 = good fit
+blr_test_hosmer_lemeshow(model3)
+
+# does adding age, sex and race improve fit over the unadjusted model?
+lrtest(model1, model3)
+```
+
+## Sensitivity analyses
+
+```{r}
+# 1. fully adjusted model (all candidate confounders)
+or_ci(model_full)
+
+# 2. linear model: difference in fruit/vegetable times per week
+s_linear <- lm(fv_week ~ cancer + age_cat + sex + race, data = BRFSS_ex)
+summary(s_linear)
+confint(s_linear)
+
+# 3. including adults whose only cancer was non-melanoma skin cancer (any cancer vs none, n = 206,624)
+BRFSS_all <- readRDS("brfss2025_fv_cancer_with_skin.rds") %>%
+  mutate(fv5_f = factor(fv5, levels = 0:1, labels = c("No", "Yes")))
+s_any <- glm(fv5_f ~ cancer + age_cat + sex + race, data = BRFSS_all, family = "binomial")
+or_ci(s_any)
+```
+
+## Summary of answers
+
+- **Question 1 (Model 1):** unadjusted OR 1.02 (95% CI 0.99 to 1.06); no association.
+- **Question 2 (Model 3):** adjusted for age, sex and race/ethnicity, OR 1.02 (0.99 to 1.06); no other candidate confounder changed the OR by 10% or more.
+- **Question 3 (Model 4, LR test):** cancer x sex interaction p = 0.32; no effect modification by sex. The ORs were about 1.02 in both men and women.
